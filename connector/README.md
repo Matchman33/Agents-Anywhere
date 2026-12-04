@@ -137,6 +137,18 @@ atomic file transactions and legacy migration.
 
 ### Sharing a local Codex app-server with Desktop
 
+On Windows, double-click [start-shared-codex.cmd](../start-shared-codex.cmd)
+in the repository. It prepares the Connector, starts a local app-server and
+opens Codex Desktop and Agents Anywhere with settings for this run. When it finds
+the Codex++ shortcut, it starts Codex++ so you can launch the enhanced Desktop
+through it. During Windows package activation the launcher temporarily publishes
+the endpoint in the user's volatile environment. It restores the previous value
+once Desktop connects or the launch fails. The launcher checks the actual Desktop
+and Connector socket connections before reporting success. If any of these apps are already running, the launcher waits for you
+to quit them so they can inherit the shared address. Keep the launcher
+window open while using the shared session. Run `start-shared-codex.cmd -CheckOnly`
+to verify both client connections without restarting your apps.
+
 Codex Desktop 26.1120.6357.0 on Windows launches a private stdio app-server by
 default. To use the same live thread from Desktop and AA Web on that build,
 start a local app-server on the work device, for example

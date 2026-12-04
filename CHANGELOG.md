@@ -24,6 +24,7 @@
 
 ### Desktop
 
+- Windows 用户可以双击仓库里的 `start-shared-codex.cmd` 一起启动 Codex Desktop 和 Agents Anywhere 并共享会话，启动器会自动准备 Connector 和本机连接。
 - Desktop 安装包自带 Pi 运行环境，第一次启动只需在本地复制，不再下载 Node 和 npm 依赖；准备失败时也不再停在启动页、点「重试」也进不去，Pi 会在第一次使用时再次准备并在会话里提示错误。（[#657](https://github.com/anywhere-labs/Agents-Anywhere/pull/657)）
 
 ### 本机连接
