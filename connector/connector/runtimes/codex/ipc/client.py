@@ -464,14 +464,15 @@ class CodexIpcClient:
         if isinstance(targets, list) and self.client_id not in targets:
             return
         method = str(message.get("method"))
-        version = message.get("version") or 0
-        if not isinstance(version, int) or version != version_for(method):
+        version = message.get("version", 0)
+        if type(version) is not int or version < 0:
+            return
+        if version != version_for(method):
             logger.debug(
-                "codex ipc broadcast version mismatch method={} version={}",
+                "codex ipc trying broadcast method={} version={}",
                 method,
                 version,
             )
-            return
         broadcast = IpcBroadcast(
             method=method,
             source_client_id=message.get("sourceClientId"),
@@ -508,9 +509,7 @@ class CodexIpcClient:
         request = _parse_request(message.get("request") or {})
         can_handle = False
         entry = self._request_handlers.get(request.method)
-        if entry is not None and accepts_version(
-            request.method, request.version, request.host_id
-        ):
+        if entry is not None:
             try:
                 can_handle = bool(await entry[0](request.params, request))
             except Exception as exc:  # noqa: BLE001
@@ -528,9 +527,6 @@ class CodexIpcClient:
 
     async def _handle_request(self, message: Mapping[str, Any]) -> None:
         request = _parse_request(message)
-        if not accepts_version(request.method, request.version, request.host_id):
-            self._respond_error(request.request_id, "request-version-mismatch")
-            return
         entry = self._request_handlers.get(request.method)
         if entry is None:
             logger.warning(
@@ -539,6 +535,15 @@ class CodexIpcClient:
             self._respond_error(request.request_id, "no-handler-for-request")
             return
         try:
+            if not accepts_version(request.method, request.version, request.host_id):
+                logger.debug(
+                    "codex ipc trying request method={} version={}",
+                    request.method,
+                    request.version,
+                )
+                if not await entry[0](request.params, request):
+                    self._respond_error(request.request_id, "no-client-found")
+                    return
             result = await entry[1](request)
         except Exception as exc:  # noqa: BLE001
             self._respond_error(request.request_id, str(exc) or "error-handling-request")

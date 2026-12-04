@@ -62,6 +62,7 @@ import type { MessageDelivery } from "@/features/message-queue/queue-model"
 import { sessionRuntimeId, sessionRuntimeType } from "@/features/dashboard/runtime-instances"
 
 import {
+  commandArgumentSuggestions,
   commandBlock,
   commandLikeToken,
   commandMatchesQuery,
@@ -76,6 +77,8 @@ import {
 
 export type { AttachedFile }
 export type { MessageDelivery }
+
+type CommandSuggestion = { command: RuntimeCommand; argument?: string }
 
 export function SessionComposer({
   token,
@@ -425,10 +428,13 @@ export function SessionComposer({
     [planCommand, planningUsable, runtimeCommands],
   )
   const offeredCommands:RuntimeCommand[] = goalUsable ? [{...planCommand,id:"goal",title:"/goal",description:tGoal("commandDescription"),metadata:{ui:{kind:"execute",argumentHint:tGoal("objective")}}},...baseOfferedCommands.filter(command=>command.id!=="goal")] : baseOfferedCommands
-  const commandSuggestions = React.useMemo(
-    () => (commandQuery === null ? [] : offeredCommands.filter((command) => commandMatchesQuery(command, commandQuery))),
-    [commandQuery, offeredCommands],
-  )
+  const argumentCommand = slashCandidate?.suffix && mode.kind === "command" ? mode.command : null
+  const commandSuggestions: CommandSuggestion[] = !slashCandidate ? []
+    : argumentCommand
+      ? commandArgumentSuggestions(slashCandidate, argumentCommand).map(argument => ({ command: argumentCommand, argument }))
+      : slashCandidate.suffix === ""
+        ? offeredCommands.filter(command => commandMatchesQuery(command, slashCandidate.command)).map(command => ({ command }))
+        : []
   // A bare "/" in a session that cannot run commands explains why instead of
   // doing nothing, e.g. a runtime or bridge that predates native commands.
   const commandsCapability = findCapability(effectiveCapabilities, CAPABILITY.commands, runtimeScope)
@@ -444,14 +450,12 @@ export function SessionComposer({
   const showCommandMenu =
     slashCandidate !== null &&
     (catalogUsable || planningUsable || goalUsable) &&
-    slashCandidate.suffix === "" &&
     attachments.length === 0 &&
     menuDismissedFor !== value &&
-    (commandSuggestions.length > 0 || (!runtimeCommands.length && (commandsLoading || commandsError)))
-  const highlightedCommand = commandSuggestions.length
-    ? commandSuggestions[Math.min(activeCommandIndex, commandSuggestions.length - 1)]
-    : null
-  React.useEffect(() => { setActiveCommandIndex(0) }, [commandQuery])
+    (commandSuggestions.length > 0 || (slashCandidate.suffix === "" && !runtimeCommands.length && (commandsLoading || commandsError)))
+  const highlightedIndex = Math.min(activeCommandIndex, commandSuggestions.length - 1)
+  const highlightedSuggestion = commandSuggestions[highlightedIndex]
+  React.useEffect(() => { setActiveCommandIndex(0) }, [commandQuery, slashCandidate?.suffix])
   // With something typed, the primary button queues it; empty, it stops the turn.
   const queueSubmitReady = queueMode && hasInput && mode.kind === "message" && !goalIntent && !goalMode && !planningIntent
   const showInterruptAction =
@@ -491,23 +495,28 @@ export function SessionComposer({
     setCommandInputError(null)
   }, [onValueChange])
 
-  const chooseCommand = (command: RuntimeCommand) => {
+  const chooseCommand = ({ command, argument }: CommandSuggestion) => {
     if(command.id==="goal" && goalUsable){setGoalMode(true);updateValue("");textareaRef.current?.focus();return}
     const block = blockOf(command)
     if (block) { setCommandInputError(blockMessage(command, block)); return }
     const sourceDraft = valueRef.current
+    if (argument !== undefined) {
+      void runCommand(command, `/${command.id} ${argument}`, sourceDraft)
+      return
+    }
     const resolved = slashIntent && exactCommand(slashIntent, [command]) === command
     const raw = resolved ? sourceDraft : `/${command.id}`
     if (command.acceptsArgs) {
-      updateValue(raw === `/${command.id}` ? `${raw} ` : raw)
+      updateValue(`${raw} `)
       textareaRef.current?.focus()
       return
     }
     void runCommand(command, raw, sourceDraft)
   }
-  const completeCommand = (command: RuntimeCommand) => {
+  const completeCommand = ({ command, argument }: CommandSuggestion) => {
     if(command.id==="goal" && goalUsable){setGoalMode(true);updateValue("");textareaRef.current?.focus();return}
-    updateValue(`/${command.id}${command.acceptsArgs ? " " : ""}`)
+    const suffix = argument !== undefined ? ` ${argument}` : command.acceptsArgs ? " " : ""
+    updateValue(`/${command.id}${suffix}`)
     textareaRef.current?.focus()
   }
 
@@ -734,14 +743,15 @@ export function SessionComposer({
               onMouseDown={(event) => event.preventDefault()}
             >
               {commandSuggestions.length > 0 ? (
-                commandSuggestions.map((command, index) => {
+                commandSuggestions.map((suggestion, index) => {
+                  const { command, argument } = suggestion
                   const block = blockOf(command)
                   const ui = commandUi(command)
-                  const hint = ui?.kind === "execute" ? ui.argumentHint : undefined
-                  const highlighted = command === highlightedCommand
+                  const hint = argument === undefined && ui?.kind === "execute" ? ui.argumentHint : undefined
+                  const highlighted = index === highlightedIndex
                   return (
                     <button
-                      key={command.id}
+                      key={argument === undefined ? command.id : `${command.id} ${argument}`}
                       id={`${commandMenuId}-${index}`}
                       type="button"
                       role="option"
@@ -752,14 +762,16 @@ export function SessionComposer({
                         highlighted && "bg-accent text-accent-foreground",
                       )}
                       onMouseEnter={() => setActiveCommandIndex(index)}
-                      onClick={() => chooseCommand(command)}
+                      onClick={() => chooseCommand(suggestion)}
                     >
                       <span className={cn("code-mono shrink-0 text-xs", block ? "text-muted-foreground" : "text-primary")}>
-                        /{command.id}{hint ? <span className="text-muted-foreground"> {hint}</span> : null}
+                        /{command.id}{argument !== undefined ? ` ${argument}` : null}{hint ? <span className="text-muted-foreground"> {hint}</span> : null}
                       </span>
-                      <span className={cn("min-w-0 flex-1 truncate text-xs", block ? "text-muted-foreground/80" : "text-muted-foreground")}>
-                        {block ? blockMessage(command, block) : commandDescription(command)}
-                      </span>
+                      {block || argument === undefined ? (
+                        <span className={cn("min-w-0 flex-1 truncate text-xs", block ? "text-muted-foreground/80" : "text-muted-foreground")}>
+                          {block ? blockMessage(command, block) : commandDescription(command)}
+                        </span>
+                      ) : null}
                     </button>
                   )
                 })
@@ -790,7 +802,7 @@ export function SessionComposer({
               aria-expanded={catalogUsable ? showCommandMenu : undefined}
               aria-controls={showCommandMenu ? commandMenuId : undefined}
               aria-autocomplete={catalogUsable ? "list" : undefined}
-              aria-activedescendant={showCommandMenu && highlightedCommand ? `${commandMenuId}-${commandSuggestions.indexOf(highlightedCommand)}` : undefined}
+              aria-activedescendant={showCommandMenu && highlightedSuggestion ? `${commandMenuId}-${highlightedIndex}` : undefined}
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing) return
                 if ((showCommandMenu || showUnavailableMenu) && event.key === "Escape") {
@@ -798,22 +810,21 @@ export function SessionComposer({
                   setMenuDismissedFor(value)
                   return
                 }
-                if (showCommandMenu && highlightedCommand) {
+                if (showCommandMenu && highlightedSuggestion) {
                   const count = commandSuggestions.length
-                  const index = commandSuggestions.indexOf(highlightedCommand)
                   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                     event.preventDefault()
-                    setActiveCommandIndex((index + (event.key === "ArrowDown" ? 1 : count - 1)) % count)
+                    setActiveCommandIndex((highlightedIndex + (event.key === "ArrowDown" ? 1 : count - 1)) % count)
                     return
                   }
                   if (event.key === "Tab" && !event.shiftKey) {
                     event.preventDefault()
-                    completeCommand(highlightedCommand)
+                    completeCommand(highlightedSuggestion)
                     return
                   }
                   if (event.key === "Enter" && !event.shiftKey) {
                     event.preventDefault()
-                    chooseCommand(highlightedCommand)
+                    chooseCommand(highlightedSuggestion)
                     return
                   }
                 }

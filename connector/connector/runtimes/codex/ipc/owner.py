@@ -265,6 +265,8 @@ class CodexIpcOwnerService:
         session_id = self.session_id_for(thread_id)
         state = self.session_states.get(session_id)
         model, permission = await self._settings_from_selections(state)
+        loaded_settings = getattr(self.sdk, "loaded_speed_settings", None)
+        speed_settings = (loaded_settings(thread_id) or {}) if callable(loaded_settings) else {}
         return conversation_state_from_thread(
             raw_thread,
             thread_id=thread_id,
@@ -275,6 +277,7 @@ class CodexIpcOwnerService:
             model_settings=model,
             permission_settings=permission,
             collaboration_mode=getattr(self.sdk, "_planning_modes", {}).get(thread_id),
+            service_tier=speed_settings.get("serviceTier"),
         )
 
     async def _settings_from_selections(
@@ -382,7 +385,10 @@ class CodexIpcOwnerService:
             "thread-follower-command-approval-decision",
             "thread-follower-file-approval-decision",
         }:
-            await self._respond(params, {"decision": params.get("decision")})
+            decision = params.get("decision")
+            if not isinstance(decision, (str, Mapping)):
+                raise TypeError("decision must be a string or an object")
+            await self._respond(params, {"decision": decision})
             result = {"ok": True}
         elif method in {
             "thread-follower-permissions-request-approval-response",
@@ -390,7 +396,9 @@ class CodexIpcOwnerService:
             "thread-follower-submit-mcp-server-elicitation-response",
         }:
             response = params.get("response")
-            await self._respond(params, response if isinstance(response, Mapping) else {})
+            if not isinstance(response, Mapping):
+                raise TypeError("response must be an object")
+            await self._respond(params, response)
             result = {"ok": True}
         elif method == "thread-follower-load-complete-history":
             revision = await self.publish(thread_id, targets=[request.source_client_id] if request.source_client_id else None)
@@ -406,7 +414,11 @@ class CodexIpcOwnerService:
             result = {"ok": True}
         elif method == "thread-follower-set-queued-follow-ups-state":
             state = params.get("state")
-            messages = state.get(thread_id) if isinstance(state, Mapping) else None
+            if not isinstance(state, Mapping):
+                raise TypeError("state must be an object")
+            messages = state.get(thread_id, [])
+            if not isinstance(messages, list):
+                raise TypeError("state entry for the current thread must be an array")
             discarded = params.get("discardedMessageIds")
             discarded_ids = (
                 {item for item in discarded if isinstance(item, str)}
@@ -415,7 +427,7 @@ class CodexIpcOwnerService:
             )
             await self._accept_queue(
                 thread_id,
-                messages if isinstance(messages, list) else [],
+                messages,
                 discarded_ids,
             )
             result = {"ok": True}
@@ -601,19 +613,20 @@ class CodexIpcOwnerService:
     async def _start_turn(self, thread_id: str, params: Mapping[str, Any]) -> dict[str, Any]:
         turn_start = params.get("turnStart")
         request = turn_start.get("request") if isinstance(turn_start, Mapping) else None
-        request = request if isinstance(request, Mapping) else {}
-        text = _input_text(request.get("input"))
+        if not isinstance(request, Mapping) or not isinstance(request.get("input"), list):
+            raise TypeError("turnStart.request.input must be an array")
+        inputs = request["input"]
         client_message_id = request.get("clientUserMessageId")
         result = await self.sdk.start_turn(
             CodexStartTurnRequest(
                 thread_id=thread_id,
-                content=text,
+                content=_input_text(inputs),
                 client_message_id=client_message_id if isinstance(client_message_id, str) else None,
                 model=_optional_str(request.get("model")),
                 effort=_optional_str(request.get("effort")),
                 approval_policy=_optional_str(request.get("approvalPolicy")),
                 approvals_reviewer=_optional_str(request.get("approvalsReviewer")),
-                attachments=_input_attachments(request.get("input")),
+                attachments=_input_attachments(inputs),
             )
         )
         payload = dict(result.payload)
@@ -622,12 +635,15 @@ class CodexIpcOwnerService:
         return payload
 
     async def _steer_turn(self, session_id: str, thread_id: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        inputs = params.get("input")
+        if not isinstance(inputs, list):
+            raise TypeError("input must be an array")
         turn_id = self.active_turn_ids.get(session_id)
         if turn_id is None:
             raise RuntimeError("no active turn to steer")
         client_message_id = params.get("clientUserMessageId")
-        images = _input_attachments(params.get("input"))
-        content = _input_text(params.get("input"))
+        images = _input_attachments(inputs)
+        content = _input_text(inputs)
         if images:
             # steer carries text only; reference images by path like the SDK path does.
             content = "\n\n".join([content, *(item.reference_note() for item in images)])
@@ -780,10 +796,16 @@ class CodexIpcOwnerService:
                 return False
             await setter(thread_id, dict(collaboration))
             applied_mode = True
-        if not selections:
-            return applied_mode
-        result = await self.apply_selections(session_id, thread_id, selections)
-        return bool(getattr(result, "ok", True))
+        if selections:
+            result = await self.apply_selections(session_id, thread_id, selections)
+            if not getattr(result, "ok", True):
+                return False
+        if "serviceTier" in settings:
+            tier = settings["serviceTier"]
+            if tier is not None and not isinstance(tier, str):
+                return False
+            return await self.sdk.update_thread_settings(thread_id, {"serviceTier": tier})
+        return bool(selections) or applied_mode
 
     async def _model_settings(self, thread_id: str) -> dict[str, Any]:
         read = await self.sdk.read_thread(thread_id=thread_id, include_turns=False)
@@ -814,6 +836,7 @@ def conversation_state_from_thread(
     model_settings: CodexModelSettings | None = None,
     permission_settings: CodexPermissionSettings | None = None,
     collaboration_mode: Mapping[str, Any] | None = None,
+    service_tier: str | None = None,
 ) -> dict[str, Any]:
     """Build a v11-shaped ``conversationState`` from app-server thread data.
 
@@ -886,7 +909,11 @@ def conversation_state_from_thread(
             "mode": "default",
             "settings": {"model": model, "reasoning_effort": effort, "developer_instructions": None},
         },
-        "latestThreadSettings": {**_latest_thread_settings(permissions, cwd, model, effort), **({"collaborationMode": dict(collaboration_mode)} if collaboration_mode is not None else {})},
+        "latestThreadSettings": {
+            **(_latest_thread_settings(permissions, cwd, model, effort) or {}),
+            **({"serviceTier": service_tier} if service_tier is not None else {}),
+            **({"collaborationMode": dict(collaboration_mode)} if collaboration_mode is not None else {}),
+        },
         "latestTokenUsageInfo": None,
         "latestTurnStartMessageId": None,
         "previousTurnModel": None,

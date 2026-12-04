@@ -10,11 +10,14 @@ and newlines; attachments remain in the draft and are not sent with commands.
 
 ## Codex
 
-AA exposes only `/compact` for Codex. It takes no arguments and requests native
-context compaction in the SDK session owned by AA. `/compact-thread` remains an
-alias of the same command, not a separate menu entry. Other Codex slash commands
-are absent from the catalog and rejected by the command API. Model, reasoning
-and permission settings remain available through the session selection controls.
+In the Web composer, enter `/speed ` to see the speeds advertised for this
+session's model. Select `fast`, `ultrafast`, or `default` to set the speed of
+subsequent turns. Ordinary messages inherit the thread's current setting,
+including a speed selected in Codex Desktop. Model, reasoning and permission
+settings are available through the session selection controls.
+
+`/compact` takes no arguments and requests native context compaction.
+`/compact-thread` is an alias of the same command.
 
 Compaction requires an idle or failed turn and respects known archived, missing,
 deleted and unavailable source states. The SDK adapter resumes the native thread

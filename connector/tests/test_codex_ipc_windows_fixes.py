@@ -6,10 +6,10 @@ These run on every platform; the socket-based IPC suites are skipped on win32.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
-from test_codex_runtime import FakeCodexClient, FakeHost, _config
-
+import pytest
 from connector.runtime_protocol import RuntimeSessionStateCache
 from connector.runtimes.codex.domain.notices import CodexNoticeRegistry
 from connector.runtimes.codex.domain.pending_messages import (
@@ -24,6 +24,7 @@ from connector.runtimes.codex.ipc.owner import CodexIpcOwnerService
 from connector.runtimes.codex.ipc.projection import CodexIpcSessionProjector
 from connector.runtimes.codex.runtime import CodexRuntime
 from connector.runtimes.codex.sdk.runtime_client import CodexTurnResult
+from test_codex_runtime import FakeCodexClient, FakeHost, _config
 
 THREAD = "019a0000-0000-7000-8000-0000000000d1"
 
@@ -56,6 +57,33 @@ def test_projector_publishes_under_the_bound_session_id() -> None:
         # A session AA created carries the server's id, not the derived one.
         await states.update(session_id="sess_bound", external_session_id=THREAD, status="idle")
         assert projector.session_id_for(THREAD) == "sess_bound"
+
+    asyncio.run(scenario())
+
+
+def test_shared_app_server_uses_sdk_without_legacy_ipc() -> None:
+    class SharedClient(FakeCodexClient):
+        uses_shared_app_server = True
+
+    async def fail_ipc_start() -> None:
+        raise AssertionError("Shared app-server used legacy IPC")
+
+    async def scenario() -> None:
+        client = SharedClient()
+        runtime = CodexRuntime(
+            config=_config(),
+            host=FakeHost(),
+            client=client,
+            ipc=SimpleNamespace(start=fail_ipc_start),  # type: ignore[arg-type]
+            ipc_enabled=True,
+            safe_ipc_write_routing=True,
+        )
+        await runtime.start()
+        assert runtime.ipc_owner is None
+        assert runtime._ipc_controller() is None
+        result = await runtime.start_turn("sess_aa", "thread_1", "hello")
+        assert result.ok
+        assert sum(method == "turn/start" for method, _ in client.requests) == 1
 
     asyncio.run(scenario())
 
@@ -203,6 +231,28 @@ def _queue_request(method: str, **params: Any) -> IpcRequest:
 
 def _message(message_id: str, text: str) -> dict[str, Any]:
     return {"id": message_id, "text": text, "context": {"prompt": text}}
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "required"),
+    (
+        ("thread-follower-start-turn", {"turnStart": {"context": {}}}, "turnStart.request.input"),
+        ("thread-follower-set-queued-follow-ups-state", {"messages": []}, "state"),
+    ),
+)
+def test_owner_rejects_incompatible_request_payload(method, params, required) -> None:
+    async def scenario() -> None:
+        owner, _client, sdk, _states, _active = _owner()
+        queued = [_message("m1", "keep")]
+        owner.queues[THREAD] = queued.copy()
+        with pytest.raises(TypeError, match=required):
+            await owner._handle_follower(
+                IpcRequest("r", method, {"conversationId": THREAD, **params}, 99)
+            )
+        assert sdk.started == []
+        assert owner.queues[THREAD] == queued
+
+    asyncio.run(scenario())
 
 
 def test_window_follow_up_on_an_idle_aa_thread_is_sent_by_the_owner() -> None:

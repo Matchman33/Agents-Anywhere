@@ -251,6 +251,8 @@ class ThreadFollower:
         self,
         thread_id: str,
         thread_settings: Mapping[str, Any],
+        *,
+        owner: str | None = None,
     ) -> FollowedThread | None:
         """Atomically expose owner-accepted settings to the next local write.
 
@@ -266,6 +268,12 @@ class ThreadFollower:
             if thread is None or thread.state is None:
                 return thread
             state = dict(thread.state)
+            if owner is not None:
+                if thread.owner_client_id != owner:
+                    return thread
+                previous = state.get("latestThreadSettings")
+                if isinstance(previous, Mapping):
+                    thread_settings = {**previous, **thread_settings}
             state["latestThreadSettings"] = dict(thread_settings)
             updated = replace(thread, state=state, updated_at=time.time())
             self._threads[thread_id] = updated

@@ -1,6 +1,7 @@
 """Commands supported by AA's native Codex runtime."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from connector.runtime_protocol import RuntimeCommand
 
@@ -16,6 +17,8 @@ ALL_STATUSES = (
 )
 OPEN_IN_CODEX_APP = "open-in-codex-app"
 KILL_CHATGPT = "kill-chatgpt"
+SPEED = "speed"
+SPEED_NAMES = {"default": "default", "priority": "fast", "fast": "fast", "ultrafast": "ultrafast"}
 ALIASES = {
     "compact-thread": "compact",
     "open-in-codex": OPEN_IN_CODEX_APP,
@@ -24,6 +27,46 @@ ALIASES = {
     "quit-chatgpt": KILL_CHATGPT,
 }
 UNAVAILABLE_SOURCES = {"archived", "unavailable", "deleted", "missing"}
+
+
+def speed_options(
+    models: Iterable[Mapping[str, Any]],
+    settings: Mapping[str, Any],
+) -> dict[str, str]:
+    model_id = settings.get("model")
+    if not model_id:
+        return {}
+    model = next(
+        (item for item in models if model_id in (item.get("id"), item.get("model"))),
+        None,
+    )
+    model = model or {}
+    tiers = [
+        tier["id"]
+        for tier in model.get("serviceTiers") or ()
+        if isinstance(tier, Mapping) and tier.get("id") in ("priority", "fast", "ultrafast")
+    ]
+    if not tiers:
+        legacy_tiers = model.get("additionalSpeedTiers") or ()
+        tiers = [tier for tier in ("priority", "ultrafast") if SPEED_NAMES[tier] in legacy_tiers]
+    if not tiers and settings.get("serviceTier") not in ("priority", "fast", "ultrafast"):
+        return {}
+    return {"default": "default", **{SPEED_NAMES[tier]: tier for tier in tiers}}
+
+
+def speed_command(options: Mapping[str, str], current_tier: Any) -> RuntimeCommand:
+    current = SPEED_NAMES.get(current_tier) if isinstance(current_tier, str) else None
+    return RuntimeCommand(
+        id=SPEED,
+        title="Speed",
+        description="Change the speed for subsequent Codex turns.",
+        accepts_args=True,
+        args_schema={"type": "string", "enum": list(options)},
+        metadata={
+            "ui": {"kind": "execute", "acceptsMultiline": False},
+            **({"speed": current} if current is not None else {}),
+        },
+    )
 
 
 def filter_commands(

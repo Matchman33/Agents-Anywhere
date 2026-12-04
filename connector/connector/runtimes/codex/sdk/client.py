@@ -91,6 +91,7 @@ from connector.runtimes.codex.sdk.shapes import (
     turn_action_result,
     turn_ref,
 )
+from connector.runtimes.codex.sdk.shared_transport import shared_transport_command
 from connector.runtimes.model_gateway import ModelGateway, model_gateway_from_config
 
 CodexApprovalSettings = tuple[AskForApproval | None, ApprovalsReviewer | None]
@@ -136,6 +137,7 @@ class CodexPlanningResumeResponse(BaseModel):
     model: str
     reasoning_effort: str | None = Field(default=None, alias="reasoningEffort")
     collaboration_mode: dict | None = Field(default=None, alias="collaborationMode")
+    service_tier: str | None = Field(default=None, alias="serviceTier")
 
 
 class CodexSettingsUpdateResponse(BaseModel):
@@ -163,11 +165,13 @@ class CodexSdkClient:
         sdk: Any | None = None,
         model_gateway: ModelGateway | None = None,
         client_factory: Callable[[], Any] | None = None,
+        uses_shared_app_server: bool = False,
     ) -> None:
         self._client = client
         self._sdk = sdk
         self._model_gateway = model_gateway
         self._client_factory = client_factory
+        self.uses_shared_app_server = uses_shared_app_server
         self._recovery_lock = asyncio.Lock()
         self._started = False
         self._handler: NotificationHandler | None = None
@@ -554,7 +558,7 @@ class CodexSdkClient:
             )
             thread_id = id_of(started.thread)
             if thread_id:
-                self._thread_settings[thread_id] = {"model": getattr(started, "model", request.model), "reasoning_effort": getattr(started, "reasoning_effort", None)}
+                self._remember_thread_settings(thread_id, started, request.model)
             if generation != self._generation:
                 raise RuntimeError("Codex disconnected while starting the thread")
             thread = codex_async_thread(self._sdk, self._client, thread_id)
@@ -797,7 +801,7 @@ class CodexSdkClient:
         collaboration = getattr(resumed, "collaboration_mode", None)
         if collaboration is not None:
             self._planning_modes[request.thread_id] = collaboration.model_dump(mode="json") if hasattr(collaboration, "model_dump") else dict(collaboration)
-        self._thread_settings[request.thread_id] = {"model": getattr(resumed, "model", request.model), "reasoning_effort": getattr(resumed, "reasoning_effort", None)}
+        self._remember_thread_settings(request.thread_id, resumed, request.model)
         thread = codex_async_thread(self._sdk, self._client, thread_id)
         if thread is not None:
             self._remember_thread(thread)
@@ -831,6 +835,39 @@ class CodexSdkClient:
 
         return thread_id in self._loaded_thread_ids
 
+    def _remember_thread_settings(
+        self, thread_id: str, response: Any, fallback_model: str | None
+    ) -> None:
+        self._thread_settings[thread_id] = {
+            "model": getattr(response, "model", fallback_model),
+            "reasoning_effort": getattr(response, "reasoning_effort", None),
+            "serviceTier": getattr(response, "service_tier", None),
+        }
+
+    def loaded_speed_settings(self, thread_id: str) -> Mapping[str, Any] | None:
+        if not self._thread_settings_update_supported:
+            return None
+        if not self.thread_loaded(thread_id):
+            return {}
+        return self._thread_settings.get(thread_id, {})
+
+    async def resume_thread_for_settings(self, thread_id: str) -> None:
+        await ensure_codex_initialized(self._client)
+        low_level_client = codex_low_level_client(self._client)
+        if low_level_client is not None:
+            try:
+                await self.ensure_thread_resumed(
+                    low_level_client, CodexResumeThreadRequest(thread_id=thread_id)
+                )
+            except JsonRpcError as exc:
+                raise RuntimeConflictError(exc.message) from exc
+
+    async def set_thread_speed(self, thread_id: str, service_tier: str) -> bool:
+        try:
+            return await self.update_thread_settings(thread_id, {"serviceTier": service_tier})
+        except JsonRpcError as exc:
+            raise RuntimeConflictError(exc.message) from exc
+
     async def update_thread_settings(
         self, thread_id: str, settings: Mapping[str, Any]
     ) -> bool:
@@ -851,6 +888,7 @@ class CodexSdkClient:
         request = await self._settings_request()
         if request is None:
             return False
+        generation = self._generation
         try:
             await request(
                 "thread/settings/update",
@@ -863,6 +901,15 @@ class CodexSdkClient:
             logger.info("codex app-server cannot update thread settings: {}", exc.message)
             self._thread_settings_update_supported = False
             return False
+        if generation != self._generation:
+            return False
+        remembered = self._thread_settings.get(thread_id)
+        if remembered is not None:
+            for key in ("model", "serviceTier"):
+                if key in settings:
+                    remembered[key] = settings[key]
+            if "effort" in settings:
+                remembered["reasoning_effort"] = settings["effort"]
         return True
 
     async def update_turn_settings(
@@ -1319,9 +1366,16 @@ class CodexSdkClient:
     async def _emit(self, message: CodexNotificationMessage) -> None:
         event = message if isinstance(message, CodexSdkEvent) else CodexSdkEvent.from_message(message)
         if event.event_type == "thread/settings/updated" and event.thread_id:
-            collaboration = event.params.get("threadSettings", {}).get("collaborationMode")
-            if isinstance(collaboration, dict):
-                self._planning_modes[event.thread_id] = collaboration
+            settings = event.params.get("threadSettings")
+            if isinstance(settings, Mapping):
+                collaboration = settings.get("collaborationMode")
+                if isinstance(collaboration, dict):
+                    self._planning_modes[event.thread_id] = collaboration
+                remembered = self._thread_settings.get(event.thread_id)
+                if remembered is not None:
+                    for key in ("model", "serviceTier"):
+                        if key in settings:
+                            remembered[key] = settings[key]
         if self._stopping:
             return
         method, thread_id, turn_id = turn_identity(message)
@@ -1353,8 +1407,11 @@ class CodexSdkClient:
 
 def sdk_client_from_config(config: RuntimeConfig) -> CodexRuntimeClient:
     sdk = _load_codex_sdk()
+    native_config = _sdk_config(sdk, config) if callable(getattr(sdk, "AsyncCodex", None)) else None
 
     def create_client() -> Any:
+        if native_config is not None:
+            return sdk.AsyncCodex(native_config)
         return _create_sdk_client(sdk, config)
 
     client = create_client()
@@ -1364,6 +1421,7 @@ def sdk_client_from_config(config: RuntimeConfig) -> CodexRuntimeClient:
         sdk=sdk,
         model_gateway=model_gateway,
         client_factory=create_client,
+        uses_shared_app_server=bool(native_config and shared_transport_command(native_config.env or {})),
     )
 
 
@@ -1454,7 +1512,10 @@ def _sdk_config(sdk: Any, config: RuntimeConfig) -> Any:
         binary_selection.login_shell,
     )
     launch_options: dict[str, Any] = {}
-    if binary_selection.codex_bin is not None:
+    shared_command = shared_transport_command(runtime_environment)
+    if shared_command is not None:
+        launch_options["launch_args_override"] = shared_command
+    elif binary_selection.codex_bin is not None:
         command = codex_launch_command(
             binary_selection.codex_bin,
             ["app-server", "--listen", "stdio://"],

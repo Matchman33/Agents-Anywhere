@@ -1,10 +1,10 @@
 """Method version table of the Codex IPC owner/follower protocol.
 
-Each request and broadcast carries an integer ``version``. Receivers compare it
-with the version they implement and silently drop broadcasts or answer
-``request-version-mismatch`` for requests when they differ, so this table must
-be kept in sync with the installed Codex extension / desktop build. Methods not
-listed here are version ``0``.
+Each request and broadcast carries an integer ``version``. Legacy Codex peers
+can filter incoming messages against their own version table. The Connector
+uses these versions for sending and attempts to parse incoming messages for
+known methods even when their versions differ. Methods not listed here are
+sent as version ``0``.
 
 Extracted from Codex extension ``openai.chatgpt`` 26.1007.21434 (identical in
 the desktop app 26.1007.21159).
@@ -75,7 +75,7 @@ def version_for(
 
 
 def accepts_version(method: str, version: int, host_id: str | None = None) -> bool:
-    """Whether an incoming message with ``version`` matches our implementation."""
+    """Whether an incoming message matches a known version of this method."""
 
     if version == version_for(method, host_id=host_id):
         return True

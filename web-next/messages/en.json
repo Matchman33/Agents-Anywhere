@@ -1159,6 +1159,7 @@
         "releasing": "Ending execution…"
       },
       "commandDescription_compact": "Compact the session context.",
+      "commandDescription_speed": "Change the session speed.",
       "commandDescription_kill-chatgpt": "Stop the ChatGPT / Codex desktop app so its threads can run in the connector's own app-server.",
       "commandDescription_open-in-codex-app": "Open this thread in the running Codex desktop app and follow it from there.",
       "approvalTitle_codex_command": "Codex wants to run a command",

@@ -135,6 +135,25 @@ atomic file transactions and legacy migration.
 
 ## Runtime Discovery
 
+### Sharing a local Codex app-server with Desktop
+
+Codex Desktop 26.1120.6357.0 on Windows launches a private stdio app-server by
+default. To use the same live thread from Desktop and AA Web on that build,
+start a local app-server on the work device, for example
+`codex app-server --listen ws://127.0.0.1:8766`. Set
+`CODEX_APP_SERVER_WS_URL=ws://127.0.0.1:8766` for both Codex Desktop and
+the Connector's Codex runtime, then restart both clients to pick up the setting.
+Use the same Codex home and account for the shared server. The Connector
+connects to this loopback endpoint and leaves the server running when it exits.
+On macOS and Linux, both clients can also use an already running local daemon
+with `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1`. `CODEX_APP_SERVER_FORCE_CLI=1`
+selects the private CLI transport.
+
+In Desktop and IDE versions that expose the owner/follower IPC router, the
+Connector tries registered methods even when the peer uses an unfamiliar
+numeric method version. A concrete request failure is reported to the caller.
+For Web speed selection, see [runtime slash commands](docs/runtime-commands.md).
+
 The default providers are Codex, Claude and DSH. The connector reports attached runtime
 capabilities to the server. Codex is discovered through the official
 `openai-codex` SDK package for sessions the connector starts itself. In addition,

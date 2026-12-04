@@ -38,6 +38,50 @@ const textSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.pr
 
 async function type(input,value) {await act(async()=>{textSetter.call(input,value);input.dispatchEvent(new window.Event('input',{bubbles:true}))})}
 
+test('the slash menu offers only the speed choices advertised for the session', async t => {
+  const calls = []
+  const speed = { ...descriptor('speed', true), argsSchema: { type: 'string', enum: ['default', 'ultrafast'] } }
+  function Host() {
+    const [value, setValue] = useState('/')
+    return h(SessionComposer, {
+      token: 'test', session, value, onValueChange: setValue, effectiveCapabilities: capability,
+      runtimeState: { status: 'idle', metadata: {}, selections: {} },
+      pendingInteractionCount: 0, sending: false, interrupting: false, takeoverBusy: false,
+      modelCatalog: null, permissionCatalog: null, runtimeCommands: [speed],
+      onCommandQueryChange() {}, onSelectionChange: async () => true,
+      onSend: async () => assert.fail('speed choices are runtime commands'),
+      onInterrupt() {}, onToggleTakeover() {},
+      onCommand: async (id, payload) => {
+        calls.push({ id, payload })
+        return { ok: true, state: 'completed' }
+      },
+    })
+  }
+
+  const host = await mount(t, h(Host))
+  const input = host.querySelector('textarea')
+  const options = () => [...host.querySelectorAll('[role=option]')]
+  const key = value => act(async () => input.dispatchEvent(new window.KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true })))
+
+  await act(async () => options()[0].click())
+  assert.equal(input.value, '/speed ')
+  assert.deepEqual(options().map(option => option.textContent), ['/speed default', '/speed ultrafast'])
+  assert.deepEqual(calls, [])
+
+  await key('ArrowDown')
+  assert.equal(options()[1].getAttribute('aria-selected'), 'true')
+  await key('Tab')
+  assert.equal(input.value, '/speed ultrafast')
+  assert.deepEqual(calls, [])
+  await key('Enter')
+  assert.deepEqual(calls, [{ id: 'speed', payload: { args: ['ultrafast'], raw: '/speed ultrafast' } }])
+
+  await type(input, '/speed d')
+  assert.deepEqual(options().map(option => option.textContent), ['/speed default'])
+  await act(async () => options()[0].click())
+  assert.deepEqual(calls[1], { id: 'speed', payload: { args: ['default'], raw: '/speed default' } })
+})
+
 test('composer inserts argument command, submits exact long raw once, preserves new typing after delayed accepted result', async t => {
   let resolve
   const calls=[];let messagesSent=0

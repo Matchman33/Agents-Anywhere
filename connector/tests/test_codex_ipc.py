@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from connector.runtime_protocol import RuntimeConfig
 from connector.runtime_protocol.host import RuntimeHostClient
 from connector.runtimes.codex.ipc import (
@@ -25,11 +24,6 @@ from connector.runtimes.codex.ipc import (
     version_for,
 )
 from connector.runtimes.codex.runtime import CodexRuntime
-
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="Codex IPC uses Unix sockets"
-)
-
 
 # -- framing -------------------------------------------------------------------
 
@@ -79,6 +73,8 @@ class _SocketDir:
     """Short temp dir so the socket path stays under the AF_UNIX limit."""
 
     def __enter__(self) -> Path:
+        if sys.platform == "win32":
+            pytest.skip("This test uses a Unix socket")
         self.path = Path(tempfile.mkdtemp(prefix="aa-ipc-", dir="/tmp"))
         return self.path
 
@@ -125,7 +121,7 @@ def test_client_initializes_against_router() -> None:
     asyncio.run(run())
 
 
-def test_broadcasts_are_fanned_out_and_version_checked() -> None:
+def test_broadcasts_are_fanned_out_to_their_targets() -> None:
     async def run() -> None:
         with _SocketDir() as home:
             router = IpcRouter()
@@ -159,26 +155,42 @@ def test_broadcasts_are_fanned_out_and_version_checked() -> None:
             assert len(got_b) == 1
             assert len(got_c) == 2
 
-            # A broadcast stamped with a foreign version is dropped by receivers.
-            a._write(
-                {
-                    "type": "broadcast",
-                    "method": "thread-stream-following-changed",
-                    "sourceClientId": a.client_id,
-                    "targetClientIds": None,
-                    "params": params,
-                    "version": 99,
-                }
-            )
-            await _settle()
-            assert len(got_b) == 1
-            assert len(got_c) == 2
-
             for client in (a, b, c):
                 await client.stop()
             await router.close()
 
     asyncio.run(run())
+
+
+def test_unknown_broadcast_version_reaches_matching_handler(tmp_path: Path) -> None:
+    client = CodexIpcClient(tmp_path)
+    broadcasts: list[IpcBroadcast] = []
+    method = "thread-stream-state-changed"
+    client.add_broadcast_handler(method, _collect(broadcasts))
+    asyncio.run(client._handle_broadcast({"method": method, "params": {}, "version": 99}))
+    assert [broadcast.version for broadcast in broadcasts] == [99]
+
+
+def test_unknown_request_version_reaches_discovery_and_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = CodexIpcClient(tmp_path)
+    messages: list[dict[str, Any]] = []
+    method = "thread-follower-start-turn"
+
+    async def can_handle(params: Any, request: IpcRequest) -> bool:
+        return params.get("conversationId") == "owned"
+
+    async def handle(request: IpcRequest) -> Any:
+        raise RuntimeError("Codex rejected the requested input")
+
+    client.add_request_handler(method, can_handle, handle)
+    monkeypatch.setattr(CodexIpcClient, "_write", lambda self, message: messages.append(message))
+    request = {"requestId": "req", "method": method, "params": {"conversationId": "owned"}, "version": 99}
+    asyncio.run(client._handle_discovery({"requestId": "discovery", "request": request}))
+    asyncio.run(client._handle_request(request))
+    assert messages[0]["response"] == {"canHandle": True}
+    assert messages[1]["error"] == "Codex rejected the requested input"
 
 
 def test_requests_are_routed_through_discovery() -> None:

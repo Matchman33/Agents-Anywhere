@@ -76,6 +76,17 @@ export function exactCommand(intent: SlashIntent, commands: RuntimeCommand[]): R
   return commands.find(item => item.id.toLowerCase() === intent.command || item.aliases.some(alias => alias.toLowerCase() === intent.command)) ?? null
 }
 
+export function commandArgumentSuggestions(intent: SlashIntent, command: RuntimeCommand): string[] {
+  const schema = command.argsSchema
+  if (!command.acceptsArgs || !intent.suffix || intent.multiline || schema?.type !== "string" || !Array.isArray(schema.enum)) return []
+  const choices = [...new Set(schema.enum.filter((value): value is string =>
+    typeof value === "string" && value.length > 0 && value === value.trim() && !/[\r\n]/.test(value),
+  ))]
+  const query = intent.suffix.trim()
+  if (choices.includes(query)) return []
+  return choices.filter(value => value.toLowerCase().startsWith(query.toLowerCase()))
+}
+
 export function commandRequest(intent: SlashIntent | null, command: RuntimeCommand): { command: string; args: string[]; raw: string } | null {
   if (!intent || (intent.multiline && !commandUiAllowsMultiline(command))) return null
   if (intent.suffix.trim() && !command.acceptsArgs) return null

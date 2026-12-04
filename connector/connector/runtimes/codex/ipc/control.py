@@ -133,6 +133,8 @@ def turn_start_request(
         return permissions.get(key) if value is None else value
 
     collaboration = state.get("latestCollaborationMode")
+    # The owner inherits its current tier when the field is omitted. Forwarding
+    # null clears it, and echoing a snapshot could overwrite a newer choice.
     return {
         "threadId": thread_id,
         "turnTrigger": "composer",
@@ -143,7 +145,6 @@ def turn_start_request(
         "model": None,
         "effort": None,
         "multiAgentMode": "explicitRequestOnly",
-        "serviceTier": None,
         "collaborationMode": collaboration if isinstance(collaboration, Mapping) else None,
         "approvalPolicy": permission("approvalPolicy"),
         "approvalsReviewer": permission("approvalsReviewer"),
@@ -420,6 +421,32 @@ class CodexIpcTurnController:
         raise RuntimeConflictError(_error_message(response))
 
     # -- selections ----------------------------------------------------------
+
+    async def update_service_tier(
+        self, thread: FollowedThread, tier: str
+    ) -> RuntimeOperationResult:
+        settings = {"serviceTier": tier}
+        response = await self._send(
+            thread,
+            "thread-follower-update-thread-settings",
+            {
+                "conversationId": thread.thread_id,
+                "threadSettings": settings,
+                "condition": None,
+                "activeTurnId": None,
+            },
+        )
+        if response is None or not response.ok:
+            return RuntimeOperationResult(
+                ok=False, code=_error_code(response), message=_error_message(response)
+            )
+        if isinstance(response.result, Mapping) and response.result.get("applied") is False:
+            return RuntimeOperationResult(
+                ok=False, code="codex_thread_settings_rejected",
+                message="Codex did not apply the speed setting.",
+            )
+        await self.follower.apply_thread_settings(thread.thread_id, settings, owner=thread.owner_client_id)
+        return RuntimeOperationResult(ok=True)
 
     async def update_selections(
         self,

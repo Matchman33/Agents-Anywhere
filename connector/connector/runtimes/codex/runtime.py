@@ -42,9 +42,13 @@ from connector.runtimes.codex.domain.capabilities import (
 from connector.runtimes.codex.domain.commands import (
     KILL_CHATGPT,
     OPEN_IN_CODEX_APP,
+    SPEED,
+    UNAVAILABLE_SOURCES,
     filter_commands,
     kill_chatgpt_command,
     open_in_codex_app_command,
+    speed_command,
+    speed_options,
 )
 from connector.runtimes.codex.domain.input_requests import (
     async_input_call_from_context,
@@ -211,6 +215,10 @@ class CodexRuntime(AgentRuntime):
             await self.ipc.stop()
         await self._lifecycle.stop()
 
+    @property
+    def _uses_shared_app_server(self) -> bool:
+        return getattr(self.client, "uses_shared_app_server", False) is True
+
     async def _start_ipc(self) -> None:
         """Connect to the Codex IDE/desktop IPC router in the background.
 
@@ -221,7 +229,7 @@ class CodexRuntime(AgentRuntime):
           them into session meta, state and notices
         """
 
-        if not self.ipc_enabled:
+        if not self.ipc_enabled or self._uses_shared_app_server:
             return
         codex_home = self.config.values.get("codexHome")
         if self.ipc is None:
@@ -307,6 +315,8 @@ class CodexRuntime(AgentRuntime):
     def _ipc_controller(self) -> CodexIpcTurnController | None:
         """Return the IPC turn controller once a follower service exists."""
 
+        if self._uses_shared_app_server:
+            return None
         if self.ipc_turns is not None:
             return self.ipc_turns
         follower = getattr(self.ipc_service, "follower", None)
@@ -354,8 +364,10 @@ class CodexRuntime(AgentRuntime):
     ) -> _CodexIpcWriteRoute:
         """Choose exactly one writer without falling through from IPC to SDK.
 
-        ``local`` is returned only when the Connector owns the thread or no
-        writer lock exists. Once an external writer lock is observed, failure
+        A configured shared app-server already owns its loaded threads and
+        handles writer locks when the Connector attempts to resume a thread.
+        With legacy IPC, ``local`` is returned only when the Connector owns the
+        thread or no writer lock exists. Once an external writer lock is observed, failure
         to reach its owner is a terminal routing result: resuming the thread in
         our own app-server would only wait again and then collide with the same
         lock. When no window answers for the locked thread, the running desktop
@@ -616,7 +628,8 @@ class CodexRuntime(AgentRuntime):
 
     def _ipc_handoff_supported(self) -> bool:
         return (
-            self.ipc_deeplink_handoff
+            not self._uses_shared_app_server
+            and self.ipc_deeplink_handoff
             and (self.ipc is not None or self.ipc_enabled)
             and ipc_deeplink.deeplink_supported()
         )
@@ -1125,8 +1138,8 @@ class CodexRuntime(AgentRuntime):
         commands = self._turns.commands.catalog(session_id, external_session_id, None, 1000)
         if self.ipc is not None or self.ipc_enabled or desktop_app.supported():
             commands = (*commands, kill_chatgpt_command(supported=desktop_app.supported()))
+        source = self._source_states.get(session_id)
         if self._ipc_handoff_supported() or self.ipc is not None:
-            source = self._source_states.get(session_id)
             commands = (
                 *commands,
                 open_in_codex_app_command(
@@ -1135,7 +1148,103 @@ class CodexRuntime(AgentRuntime):
                     source_availability=source.state.availability if source else None,
                 ),
             )
+        cached = self._session_states.get(session_id)
+        thread_id = external_session_id or (cached.external_session_id if cached else None)
+        if thread_id and (source is None or source.state.availability not in UNAVAILABLE_SOURCES):
+            thread = self._ipc_attached_thread(session_id, thread_id)
+            settings = await self._speed_settings(thread_id, thread)
+            options = self._speed_options(settings)
+            if options:
+                commands = (*commands, speed_command(options, settings.get("serviceTier")))
         return filter_commands(commands, query, limit)
+
+    async def _speed_settings(
+        self, thread_id: str, thread: FollowedThread | None
+    ) -> Mapping[str, Any]:
+        if thread is not None:
+            state = thread.state or {}
+            settings = state.get("latestThreadSettings")
+            if not isinstance(settings, Mapping) or "serviceTier" not in settings:
+                return {}
+            return {"model": state.get("latestModel"), **settings}
+        loaded_settings = getattr(self.client, "loaded_speed_settings", None)
+        if not callable(loaded_settings) or self.client is None:
+            return {}
+        settings = loaded_settings(thread_id)
+        if settings is None or settings or not self._uses_shared_app_server:
+            return settings or {}
+        try:
+            result = await self.client.read_thread(thread_id, include_turns=False)
+        except Exception as exc:  # noqa: BLE001 - command discovery is best-effort
+            logger.debug("Could not read Codex thread settings thread={} error={}", thread_id, exc)
+            return {}
+        state = result.thread
+        if not isinstance(state, Mapping) or state.get("archived") is True:
+            return {}
+        status = state.get("status")
+        # A thread can be live on the shared server before this client has a
+        # handle. A history-only thread should never be resumed by the menu.
+        return state if isinstance(status, Mapping) and status.get("type") in {"idle", "active"} else {}
+
+    def _speed_options(self, settings: Mapping[str, Any]) -> dict[str, str]:
+        catalog = self._get_model_list_result()
+        return speed_options(catalog.models if catalog is not None else (), settings)
+
+    async def _execute_speed(
+        self, session_id: str, thread_id: str | None, requested_speed: str
+    ) -> RuntimeCommandResult:
+        speed = requested_speed.strip().lower()
+        if speed not in {"default", "fast", "ultrafast"}:
+            return RuntimeCommandResult(
+                SPEED, ok=False, code="invalid_command",
+                message="Use /speed default, /speed fast, or /speed ultrafast.",
+            )
+        cached = self._session_states.get(session_id)
+        thread_id = thread_id or (cached.external_session_id if cached else None)
+        source = self._source_states.get(session_id)
+        if not thread_id or (source is not None and source.state.availability in UNAVAILABLE_SOURCES):
+            return RuntimeCommandResult(
+                SPEED, ok=False, code="command_unavailable",
+                message="This Codex session is unavailable.",
+            )
+        route = await self._ipc_route_for_write(session_id, thread_id)
+        if route.kind == "blocked":
+            return RuntimeCommandResult(SPEED, ok=False, code=route.code, message=route.message)
+        settings = await self._speed_settings(thread_id, route.thread)
+        tier = self._speed_options(settings).get(speed)
+        if tier is None:
+            return RuntimeCommandResult(
+                SPEED, ok=False, code="command_unavailable",
+                message="This speed is unavailable for the current Codex session.",
+            )
+        if route.thread is not None:
+            controller = self._ipc_controller()
+            assert controller is not None
+            result = await controller.update_service_tier(route.thread, tier)
+            if not result.ok:
+                return RuntimeCommandResult(SPEED, ok=False, code=result.code, message=result.message)
+        else:
+            try:
+                if self._uses_shared_app_server:
+                    resume = getattr(self.client, "resume_thread_for_settings", None)
+                    if callable(resume):
+                        await resume(thread_id)
+                        settings = await self._speed_settings(thread_id, None)
+                        tier = self._speed_options(settings).get(speed)
+                setter = getattr(self.client, "set_thread_speed", None)
+                applied = bool(tier and callable(setter) and await setter(thread_id, tier))
+            except RuntimeConflictError as exc:
+                return RuntimeCommandResult(SPEED, ok=False, code="command_rejected", message=str(exc))
+            if not applied:
+                return RuntimeCommandResult(
+                    SPEED, ok=False, code="command_unavailable",
+                    message="Codex did not apply the speed setting.",
+                )
+            if self.ipc_owner is not None:
+                self.ipc_owner.notify_thread(thread_id)
+        return RuntimeCommandResult(
+            SPEED, result={"executionState": "completed", "speed": speed, "serviceTier": tier}
+        )
 
     async def execute_command(
         self,
@@ -1150,6 +1259,8 @@ class CodexRuntime(AgentRuntime):
                 name, text = command_input(command, raw, args)
             except (ValueError, TypeError):
                 name, text = "", ""
+            if name == SPEED:
+                return await self._execute_speed(session_id, external_session_id, text)
             if name in {OPEN_IN_CODEX_APP, KILL_CHATGPT} and text.strip():
                 return RuntimeCommandResult(
                     command=name,

@@ -1,13 +1,18 @@
 """Exercise commands through the public runtime without a desktop IPC owner."""
 
 import asyncio
+from dataclasses import replace
 
 import pytest
-from test_codex_runtime import FakeCodexClient, FakeHost, _config
-
 from connector.runtime_protocol import RuntimeConflictError
 from connector.runtimes.codex.ipc import FollowedThread, IpcResponse
+from connector.runtimes.codex.ipc.control import turn_start_request
 from connector.runtimes.codex.runtime import CodexRuntime
+from connector.runtimes.codex.sdk.runtime_client import (
+    CodexModelListResult,
+    CodexThreadReadResult,
+)
+from test_codex_runtime import FakeCodexClient, FakeHost, _config
 
 
 async def runtime_fixture(status="idle", client=None):
@@ -274,6 +279,12 @@ class _HeldFollower:
         )
         return self.thread
 
+    async def apply_thread_settings(self, thread_id, settings, *, owner):
+        if self.thread is not None and self.thread.owner_client_id == owner:
+            state = dict(self.thread.state or {})
+            state["latestThreadSettings"] = {**state.get("latestThreadSettings", {}), **settings}
+            self.thread = replace(self.thread, state=state)
+
 
 class _HeldService:
     def __init__(self, follower) -> None:
@@ -324,6 +335,146 @@ async def held_runtime_fixture(ipc, follower):
     )
     await runtime._session_states.update("sess_1", "thread_1", status="idle")
     return runtime, client
+
+
+@pytest.mark.parametrize("tier", [None, "default", "priority", "ultrafast"])
+def test_followed_start_turn_inherits_owners_current_service_tier(tier):
+    settings = {"latestThreadSettings": {"serviceTier": tier}}
+    assert "serviceTier" not in turn_start_request("thread_1", settings, "hello", "msg_1")
+
+
+def test_speed_command_changes_followed_thread_and_limits_options_to_current_model():
+    async def check():
+        ipc = _OwnerIpc()
+        follower = _HeldFollower()
+        thread = await follower.follow("thread_1")
+        follower.thread = replace(thread, state={**thread.state, "latestThreadSettings": {
+            "model": "gpt-example", "modelProvider": "openai", "serviceTier": "priority",
+        }})
+        runtime, client = await held_runtime_fixture(ipc, follower)
+        runtime._lifecycle.model_list_result = CodexModelListResult(models=(
+            {"id": "gpt-example", "serviceTiers": [{"id": "priority"}]},
+            {"id": "gpt-other", "serviceTiers": [{"id": "ultrafast"}]},
+        ))
+        (command,) = await runtime.list_commands("sess_1", "thread_1", query="speed")
+        assert command.accepts_args
+        assert command.args_schema == {"type": "string", "enum": ["default", "fast"]}
+        assert command.metadata["speed"] == "fast"
+        invalid = await runtime.execute_command("sess_1", "speed", "thread_1", "/speed ultrafast")
+        assert not invalid.ok
+        assert ipc.calls == []
+        result = await runtime.execute_command("sess_1", "speed", "thread_1", "/speed default")
+        assert result.ok
+        assert result.result["speed"] == "default"
+        assert ipc.calls == [("thread-follower-update-thread-settings", {
+            "conversationId": "thread_1", "threadSettings": {"serviceTier": "default"},
+            "condition": None, "activeTurnId": None,
+        }, "codex-app")]
+        assert client.requests == []
+        (updated,) = await runtime.list_commands("sess_1", "thread_1", query="speed")
+        assert updated.metadata["speed"] == "default"
+
+    run(check())
+
+
+def test_speed_command_changes_loaded_sdk_thread_using_advertised_native_id():
+    class LoadedClient(FakeCodexClient):
+        def __init__(self):
+            super().__init__()
+            self.speed_settings = {
+                "model": "gpt-example",
+                "modelProvider": "openai",
+                "serviceTier": "default",
+            }
+
+        def loaded_speed_settings(self, thread_id):
+            return self.speed_settings if thread_id == "thread_1" else {}
+
+        async def set_thread_speed(self, thread_id, tier):
+            settings = {"serviceTier": tier}
+            self.record_request("thread/settings/update", {"threadId": thread_id, **settings})
+            self.speed_settings.update(settings)
+            return True
+
+    async def check():
+        runtime, client, _ = await runtime_fixture(client=LoadedClient())
+        runtime._lifecycle.model_list_result = CodexModelListResult(models=(
+            {"id": "gpt-example", "serviceTiers": [{"id": "fast"}, {"id": "ultrafast"}]},
+        ))
+        (command,) = await runtime.list_commands("sess_1", "thread_1", query="speed")
+        assert command.args_schema == {"type": "string", "enum": ["default", "fast", "ultrafast"]}
+        assert await runtime.list_commands("sess_1", "unloaded", query="speed") == ()
+        result = await runtime.execute_command("sess_1", "speed", "thread_1", "/speed fast")
+        assert result.ok and result.result["serviceTier"] == "fast"
+        result = await runtime.execute_command("sess_1", "speed", "thread_1", "/speed ultrafast")
+        assert result.ok and result.result["serviceTier"] == "ultrafast"
+        assert client.requests == [
+            ("thread/settings/update", {"threadId": "thread_1", "serviceTier": "fast"}),
+            ("thread/settings/update", {"threadId": "thread_1", "serviceTier": "ultrafast"}),
+        ]
+        client.speed_settings["model"] = "unadvertised-custom-model"
+        (reset_only,) = await runtime.list_commands("sess_1", "thread_1", query="speed")
+        assert reset_only.args_schema["enum"] == ["default"]
+        client.speed_settings["serviceTier"] = "default"
+        assert await runtime.list_commands("sess_1", "thread_1", query="speed") == ()
+
+    run(check())
+
+
+def test_speed_command_resumes_an_active_shared_thread_only_on_execution():
+    class SharedClient(FakeCodexClient):
+        uses_shared_app_server = True
+
+        def __init__(self):
+            super().__init__()
+            self.settings = {}
+            self.status = "active"
+
+        def loaded_speed_settings(self, thread_id):
+            return self.settings
+
+        async def read_thread(self, thread_id, include_turns=True):
+            assert not include_turns
+            return CodexThreadReadResult(thread={"model": "gpt-example", "status": {"type": self.status}})
+
+        async def resume_thread_for_settings(self, thread_id):
+            self.requests.append(("thread/resume", {"threadId": thread_id}))
+            self.settings = {"model": "gpt-example", "modelProvider": "custom", "serviceTier": "priority"}
+
+        async def set_thread_speed(self, thread_id, tier):
+            assert self.settings
+            settings = {"serviceTier": tier}
+            self.requests.append(("thread/settings/update", {"threadId": thread_id, **settings}))
+            return True
+
+    async def check():
+        runtime, client, _ = await runtime_fixture(status="running", client=SharedClient())
+        runtime._lifecycle.model_list_result = CodexModelListResult(models=(
+            {"id": "gpt-example", "serviceTiers": [{"id": "priority"}, {"id": "ultrafast"}]},
+        ))
+        client.status = "notLoaded"
+        assert await runtime.list_commands("sess_1", "thread_1", query="speed") == ()
+        invalid = await runtime.execute_command("sess_1", "speed", "thread_1", "/speed fast")
+        assert not invalid.ok and client.requests == []
+        client.status = "active"
+        (command,) = await runtime.list_commands("sess_1", "thread_1", query="speed")
+        assert command.args_schema == {"type": "string", "enum": ["default", "fast", "ultrafast"]}
+        assert client.requests == []
+        result = await runtime.execute_command("sess_1", "speed", "thread_1", "/speed ultrafast")
+        assert result.ok and result.result["serviceTier"] == "ultrafast"
+        assert client.requests == [
+            ("thread/resume", {"threadId": "thread_1"}),
+            ("thread/settings/update", {"threadId": "thread_1", "serviceTier": "ultrafast"}),
+        ]
+        await runtime._source_states.update(
+            session_id="sess_1", external_session_id="thread_1", availability="archived",
+            reason=None, observed_at=None, observation_origin="inventory",
+        )
+        assert await runtime.list_commands("sess_1", "thread_1", query="speed") == ()
+        invalid = await runtime.execute_command("sess_1", "speed", "thread_1", "/speed default")
+        assert not invalid.ok and len(client.requests) == 2
+
+    run(check())
 
 
 def test_compact_of_a_thread_held_by_codex_app_goes_to_its_owner():
