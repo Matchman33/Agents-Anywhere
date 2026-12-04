@@ -10,9 +10,11 @@ and newlines; attachments remain in the draft and are not sent with commands.
 
 ## Codex
 
-In the Web composer, enter `/speed ` to see the speeds advertised for this
-session's model. Select `fast`, `ultrafast`, or `default` to set the speed of
-subsequent turns. Ordinary messages inherit the thread's current setting,
+In the Web composer toolbar, open the lightning-bolt speed selector to see the
+current setting and choose a speed offered by the session's model. When the
+runtime has not reported the current setting, the control is labeled **Speed**.
+Choosing a speed applies it to subsequent turns and keeps the message draft.
+The same choices are available through `/speed `. Ordinary messages inherit the thread's current setting,
 including a speed selected in Codex Desktop. Model, reasoning and permission
 settings are available through the session selection controls.
 

@@ -38,6 +38,42 @@ const textSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.pr
 
 async function type(input,value) {await act(async()=>{textSetter.call(input,value);input.dispatchEvent(new window.Event('input',{bubbles:true}))})}
 
+test('the toolbar shows the current speed and changes it without sending or clearing the draft', async t => {
+  const calls = []
+  function Host() {
+    const [speed, setSpeed] = useState('fast')
+    const [value, setValue] = useState('unfinished draft')
+    const command = descriptor('speed', true)
+    command.argsSchema.enum = ['default', 'fast', 'ultrafast']
+    command.metadata.speed = speed
+    return h(SessionComposer, {
+      token: 'test', session, value, onValueChange: setValue, effectiveCapabilities: capability,
+      runtimeState: { status: 'idle', metadata: {}, selections: {} },
+      pendingInteractionCount: 0, sending: false, interrupting: false, takeoverBusy: false,
+      modelCatalog: null, permissionCatalog: null, runtimeCommands: [command],
+      onCommandQueryChange() {}, onSelectionChange: async () => true,
+      onSend: async () => assert.fail('choosing a speed must not send a turn'),
+      onInterrupt() {}, onToggleTakeover() {},
+      onCommand: async (id, request) => {
+        calls.push([id, request])
+        setSpeed(request.args[0])
+        return { ok: true, state: 'completed' }
+      },
+    })
+  }
+  const host = await mount(t, h(Host))
+  const select = host.querySelector('select[aria-label="Speed"]')
+  assert.equal(select.value, 'fast')
+  assert.deepEqual([...select.options].map(x => x.text), ['Default', 'Fast', 'UltraFast'])
+  await act(async () => {
+    select.value = 'ultrafast'
+    select.dispatchEvent(new window.Event('change', { bubbles: true }))
+  })
+  assert.deepEqual(calls, [['speed', {args: ['ultrafast'], raw: '/speed ultrafast'}]])
+  assert.equal(select.value, 'ultrafast')
+  assert.equal(host.querySelector('textarea').value, 'unfinished draft')
+})
+
 test('the slash menu offers only the speed choices advertised for the session', async t => {
   const calls = []
   const speed = { ...descriptor('speed', true), argsSchema: { type: 'string', enum: ['default', 'ultrafast'] } }

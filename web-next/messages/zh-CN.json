@@ -1035,6 +1035,8 @@
       "commandMultiline": "此指令不支持多行输入。",
       "commandInvalidArgs": "此指令不接受这些参数。",
       "commandAccepted": "指令已接受，后台任务可能仍在进行。",
+      "speedSelector": "速度",
+      "speedDefault": "默认",
       "commandCompleted": "指令已完成。",
       "commandUnknownOutcome": "结果尚不确定，请先检查会话状态再决定是否重试。",
       "commandReason_session_unloaded": "请先打开此会话，再运行指令。",

@@ -3,7 +3,7 @@
 import * as React from "react"
 import { runtimeFailureOf, useRuntimeErrorText } from "@/lib/runtime-error-text"
 import { parsePlanningCommand } from "@/features/planning/commands"
-import { ArrowUp, Check, ChevronDown, ListPlus, Loader2, Square, X } from "lucide-react"
+import { ArrowUp, Check, ChevronDown, ListPlus, Loader2, Square, X, Zap } from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
@@ -63,6 +63,7 @@ import { sessionRuntimeId, sessionRuntimeType } from "@/features/dashboard/runti
 
 import {
   commandArgumentSuggestions,
+  commandArgumentChoices,
   commandBlock,
   commandLikeToken,
   commandMatchesQuery,
@@ -95,6 +96,7 @@ export function SessionComposer({
   modelCatalog,
   permissionCatalog,
   runtimeCommands,
+  onSpeedMenuOpen,
   commandsLoading = false,
   commandsError = false,
   onCommandQueryChange,
@@ -118,6 +120,7 @@ export function SessionComposer({
   modelCatalog: ProtocolModelCatalog | null
   permissionCatalog: ProtocolPermissionCatalog | null
   runtimeCommands: RuntimeCommand[]
+  onSpeedMenuOpen?: () => void
   commandsLoading?: boolean
   commandsError?: boolean
   onCommandQueryChange: (query: string | null) => void
@@ -467,6 +470,10 @@ export function SessionComposer({
     onCommandQueryChange(commandQuery)
   }, [commandQuery, onCommandQueryChange])
   const commandBusy = sending || interrupting || commandPending
+  const speedCommand = runtimeCommands.find(command => command.id === "speed" && commandUi(command)?.kind === "execute")
+  const speeds = speedCommand ? commandArgumentChoices(speedCommand) : []
+  const currentSpeed = speedCommand?.metadata?.speed
+  const selectedSpeed = typeof currentSpeed === "string" && speeds.includes(currentSpeed) ? currentSpeed : ""
   const blockOf = (command: RuntimeCommand): CommandBlock | null => (command === planCommand || (command.id === "goal" && goalUsable)) ? null : commandBusy ? "busy" : commandBlock(command, runtimeStatus, {
     capability: canUseCommands,
     writable: session.takeover && !sourceUnavailable && !creatingSession,
@@ -520,12 +527,12 @@ export function SessionComposer({
     textareaRef.current?.focus()
   }
 
-  const runCommand = async (command: RuntimeCommand, raw: string, sourceDraft = raw) => {
+  const runCommand = async (command: RuntimeCommand, raw: string, sourceDraft: string | null = raw) => {
     if (pendingCommandRef.current) return
     const intent = parseSlashIntent(raw)
     const block = blockOf(command)
     if (block) { setCommandInputError(blockMessage(command, block)); return }
-    if (attachments.length) { setCommandInputError(tSession("commandAttachments")); return }
+    if (sourceDraft !== null && attachments.length) { setCommandInputError(tSession("commandAttachments")); return }
     const request = commandRequest(intent, command)
     if (!request) { setCommandInputError(tSession(intent?.multiline ? "commandMultiline" : "commandInvalidArgs")); return }
     const ui = commandUi(command)
@@ -957,6 +964,27 @@ export function SessionComposer({
                 </>
               )
             ) : null}
+            {speedCommand && speeds.length > 0 && (
+              <label className="relative flex h-8 min-w-0 shrink items-center gap-1 rounded-xl px-1.5 text-sm text-muted-foreground hover:bg-accent focus-within:ring-2 focus-within:ring-ring">
+                <Zap aria-hidden="true" className="pointer-events-none size-3.5 shrink-0" />
+                <select
+                  aria-label={tSession("speedSelector")}
+                  className="h-full min-w-0 cursor-pointer appearance-none rounded bg-transparent pr-4 text-foreground outline-none disabled:cursor-default disabled:opacity-50"
+                  value={selectedSpeed}
+                  disabled={Boolean(blockOf(speedCommand))}
+                  onFocus={onSpeedMenuOpen}
+                  onChange={event => { void runCommand(speedCommand, `/speed ${event.target.value}`, null) }}
+                >
+                  {!selectedSpeed && <option value="" disabled>{tSession("speedSelector")}</option>}
+                  {speeds.map(speed => (
+                    <option key={speed} value={speed}>
+                      {speed === "default" ? tSession("speedDefault") : speed === "fast" ? "Fast" : speed === "ultrafast" ? "UltraFast" : speed}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-1.5 size-3" />
+              </label>
+            )}
             <div
               role="switch"
               aria-checked={session.takeover}

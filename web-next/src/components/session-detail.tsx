@@ -313,7 +313,7 @@ function SessionDetailVisit({
     resolve: (confirmed: boolean) => void
   } | null>(null)
   const [sourceErrorCode, setSourceErrorCode] = React.useState<SessionSourceErrorCode | null>(null)
-  const [commandQuery, setCommandQuery] = React.useState<string | null>(null)
+  const [commandRefresh, refreshCommands] = React.useReducer((count: number) => count + 1, 0)
   const [blockingInteractionStackHeight, setBlockingInteractionStackHeight] = React.useState(0)
   const [composerHeight, setComposerHeight] = React.useState(144)
   const [timelineGroupOpenByKey, setTimelineGroupOpenByKey] = React.useState<Record<string, boolean>>(cached?.groupOpen ?? {})
@@ -390,8 +390,9 @@ function SessionDetailVisit({
   const catalogRevision = typeof catalogMetadata?.catalogRevision === "string" ? catalogMetadata.catalogRevision : ""
   const commandAvailable = Boolean(commandCapability?.supported && commandCapability.available && commandCapability.allowed && session?.connectorStatus === "online")
   const { commands: runtimeCommands, loading: commandsLoading, error: commandsError } = useRuntimeCommands({
-    token, sessionId: commandSessionId, open: commandQuery !== null,
-    available: commandAvailable, catalogRevision, runtimeStatus, recoveryGeneration: remote.recoveryGeneration,
+    token, sessionId: commandSessionId, open: !isLocalOptimisticSession,
+    available: commandAvailable, catalogRevision: JSON.stringify([catalogRevision, runtimeState?.selections?.model, commandRefresh]),
+    runtimeStatus, recoveryGeneration: remote.recoveryGeneration,
   })
 
   React.useEffect(() => {
@@ -444,7 +445,7 @@ function SessionDetailVisit({
   }, [session?.id, session?.sourceAvailability, sessionId])
 
   const handleCommandQueryChange = React.useCallback((query: string | null) => {
-    setCommandQuery(query)
+    if (query === "") refreshCommands()
   }, [])
   const handleTimelineGroupOpenChange = React.useCallback((key: string, open: boolean) => {
     setTimelineGroupOpenByKey((current) => {
@@ -937,7 +938,9 @@ function SessionDetailVisit({
         setState((current) => current?.session.id === sessionId ? { ...current, session: response.session! } : current)
         onSessionUpdated?.(response.session)
       }
-      return commandResult(response)
+      const outcome = commandResult(response)
+      if (isCurrentRequest() && command === "speed") refreshCommands()
+      return outcome
     } catch (err) {
       return commandTransportFailure(err, tSession("commandFailed"))
     } finally {
@@ -1453,6 +1456,7 @@ function SessionDetailVisit({
             modelCatalog={state?.catalogs.model ?? null}
             permissionCatalog={state?.catalogs.permission ?? null}
             runtimeCommands={runtimeCommands}
+            onSpeedMenuOpen={refreshCommands}
             commandsLoading={commandsLoading}
             commandsError={commandsError}
             onCommandQueryChange={handleCommandQueryChange}

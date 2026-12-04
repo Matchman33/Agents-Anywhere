@@ -1035,6 +1035,8 @@
       "commandMultiline": "This command does not accept multiple lines.",
       "commandInvalidArgs": "This command does not accept these arguments.",
       "commandAccepted": "Command accepted; background work may still be running.",
+      "speedSelector": "Speed",
+      "speedDefault": "Default",
       "commandCompleted": "Command completed.",
       "commandUnknownOutcome": "The result is unknown. Check the session before trying again.",
       "commandReason_session_unloaded": "Open this session before running the command.",
